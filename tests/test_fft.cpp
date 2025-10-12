@@ -33,6 +33,24 @@ std::vector<yo_cf32> run_yofft(const std::vector<yo_cf32>& input, bool inverse) 
     return output;
 }
 
+std::vector<yo_cf32> run_yofft_non_recursive(const std::vector<yo_cf32>& input, bool inverse) {
+    std::vector<yo_cf32> output(input.size());
+    void* fft_hdl = yo_fft_radix2_init(static_cast<int>(input.size()));
+    EXPECT_NE(fft_hdl, nullptr);
+    if (!fft_hdl) {
+        return output;
+    }
+    
+    if (inverse) {
+        yo_ifft_radix2_non_recursive(fft_hdl, input.data(), output.data());
+    } else {
+        yo_fft_radix2_non_recursive(fft_hdl, input.data(), output.data());
+    }
+    
+    yo_fft_radix2_free(fft_hdl);
+    return output;
+}
+
 std::vector<yo_cf32> run_kissfft(const std::vector<yo_cf32>& input, bool inverse) {
     std::vector<yo_cf32> output(input.size());
     std::vector<kiss_fft_cpx> kiss_input(input.size());
@@ -159,3 +177,125 @@ TEST(FFTErrorHandlingTest, RejectsNonPowerOfTwo) {
     EXPECT_EQ(yo_fft_radix2(input.data(), output.data(), input.size()), YO_FFT_ERROR_INVALID_SIZE);
     EXPECT_EQ(yo_ifft_radix2(input.data(), output.data(), input.size()), YO_FFT_ERROR_INVALID_SIZE);
 }
+
+// Non-recursive FFT tests
+class FFTNonRecursiveComparisonTest : public ::testing::Test {
+protected:
+    void compare_with_reference(const std::vector<yo_cf32>& input) {
+        ASSERT_FALSE(input.empty());
+        ASSERT_EQ(input.size() & (input.size() - 1), 0u) << "Input size must be power of two.";
+
+        auto forward_yofft = run_yofft_non_recursive(input, /*inverse=*/false);
+        auto forward_kiss = run_kissfft(input, /*inverse=*/false);
+        expect_vectors_close(forward_yofft, forward_kiss, kTolerance);
+
+        auto inverse_yofft = run_yofft_non_recursive(forward_yofft, /*inverse=*/true);
+        auto inverse_kiss = run_kissfft(forward_kiss, /*inverse=*/true);
+        expect_vectors_close(inverse_yofft, inverse_kiss, kTolerance);
+
+        for (size_t i = 0; i < input.size(); ++i) {
+            EXPECT_LT(complex_diff(inverse_yofft[i], input[i]), kTolerance)
+                << "Round-trip mismatch at index " << i;
+        }
+    }
+    
+    void compare_recursive_with_non_recursive(const std::vector<yo_cf32>& input) {
+        ASSERT_FALSE(input.empty());
+        ASSERT_EQ(input.size() & (input.size() - 1), 0u) << "Input size must be power of two.";
+
+        auto forward_recursive = run_yofft(input, /*inverse=*/false);
+        auto forward_non_recursive = run_yofft_non_recursive(input, /*inverse=*/false);
+        expect_vectors_close(forward_recursive, forward_non_recursive, kTolerance);
+
+        auto inverse_recursive = run_yofft(forward_recursive, /*inverse=*/true);
+        auto inverse_non_recursive = run_yofft_non_recursive(forward_non_recursive, /*inverse=*/true);
+        expect_vectors_close(inverse_recursive, inverse_non_recursive, kTolerance);
+    }
+};
+
+TEST_F(FFTNonRecursiveComparisonTest, ConstantSignal) {
+    std::vector<yo_cf32> input(8, make_sample(1.0f));
+    compare_with_reference(input);
+    compare_recursive_with_non_recursive(input);
+}
+
+TEST_F(FFTNonRecursiveComparisonTest, ImpulseSignal) {
+    std::vector<yo_cf32> input(8, make_sample(0.0f));
+    input[0] = make_sample(1.0f);
+    compare_with_reference(input);
+    compare_recursive_with_non_recursive(input);
+}
+
+TEST_F(FFTNonRecursiveComparisonTest, SingleFrequency) {
+    const size_t N = 16;
+    std::vector<yo_cf32> input(N);
+    const float two_pi_over_n = 2.0f * kPi / static_cast<float>(N);
+    for (size_t k = 0; k < N; ++k) {
+        input[k] = make_sample(std::cos(two_pi_over_n * static_cast<float>(k)));
+    }
+    compare_with_reference(input);
+    compare_recursive_with_non_recursive(input);
+}
+
+TEST_F(FFTNonRecursiveComparisonTest, RandomSignal) {
+    compare_with_reference(make_random_signal(32, 0.5f));
+    compare_recursive_with_non_recursive(make_random_signal(32, 0.5f));
+}
+
+TEST_F(FFTNonRecursiveComparisonTest, ComplexSignal) {
+    std::vector<yo_cf32> input = {
+        make_sample(1.0f, 1.0f),
+        make_sample(-0.5f, 2.0f),
+        make_sample(0.25f, -1.5f),
+        make_sample(3.0f, 0.0f),
+        make_sample(-2.0f, -0.75f),
+        make_sample(0.0f, 1.0f),
+        make_sample(1.5f, -0.25f),
+        make_sample(-1.0f, 0.5f)
+    };
+    compare_with_reference(input);
+    compare_recursive_with_non_recursive(input);
+}
+
+TEST_F(FFTNonRecursiveComparisonTest, LargeSignal) {
+    compare_with_reference(make_random_signal(128, 1.0f));
+    compare_recursive_with_non_recursive(make_random_signal(128, 1.0f));
+}
+
+TEST(FFTNonRecursiveErrorHandlingTest, InitRejectsNonPowerOfTwo) {
+    void* fft_hdl = yo_fft_radix2_init(3);
+    EXPECT_EQ(fft_hdl, nullptr);
+    
+    fft_hdl = yo_fft_radix2_init(7);
+    EXPECT_EQ(fft_hdl, nullptr);
+}
+
+TEST(FFTNonRecursiveErrorHandlingTest, InitAcceptsPowerOfTwo) {
+    void* fft_hdl = yo_fft_radix2_init(8);
+    EXPECT_NE(fft_hdl, nullptr);
+    yo_fft_radix2_free(fft_hdl);
+    
+    fft_hdl = yo_fft_radix2_init(64);
+    EXPECT_NE(fft_hdl, nullptr);
+    yo_fft_radix2_free(fft_hdl);
+}
+
+TEST(FFTNonRecursiveErrorHandlingTest, HandlesNullPointers) {
+    yo_cf32 buffer[4] = {};
+    
+    // Test with null handle
+    yo_fft_radix2_non_recursive(nullptr, buffer, buffer);
+    yo_ifft_radix2_non_recursive(nullptr, buffer, buffer);
+    
+    // Test with null input/output
+    void* fft_hdl = yo_fft_radix2_init(4);
+    ASSERT_NE(fft_hdl, nullptr);
+    
+    yo_fft_radix2_non_recursive(fft_hdl, nullptr, buffer);
+    yo_fft_radix2_non_recursive(fft_hdl, buffer, nullptr);
+    yo_ifft_radix2_non_recursive(fft_hdl, nullptr, buffer);
+    yo_ifft_radix2_non_recursive(fft_hdl, buffer, nullptr);
+    
+    yo_fft_radix2_free(fft_hdl);
+}
+
